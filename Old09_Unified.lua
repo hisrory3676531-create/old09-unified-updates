@@ -1,5 +1,5 @@
 script_name('Old 09 Family HUD')
-script_version('3.6.1')
+script_version('3.6.2')
 script_properties('work-in-pause')
 
 local json = require 'cjson'
@@ -3339,7 +3339,8 @@ end
 
 local function makeUpdateDownloader(files,download,clock)
  local base='https://raw.githubusercontent.com/hisrory3676531-create/old09-unified-updates/main/'
- return function(kind,record,done)
+ local pending={}
+ local function fetch(kind,record,done)
   local path=files.temporary()
   if not path then return false end
   local limit=kind=='manifest' and 512 or record.size
@@ -3347,19 +3348,27 @@ local function makeUpdateDownloader(files,download,clock)
   local finished=false
   local ok=pcall(download,base..filename..'?t='..tostring(clock()),path,function(_,status)
    if finished then return end
-   if status==6 or status==58 then
+   if status==58 then
     finished=true
-    local data=status==6 and files.readLimited(path,limit) or nil
-    os.remove(path)
-    done(data)
+    pending[#pending+1]={path=path,limit=limit,done=done}
    end
   end)
   if not ok and not finished then os.remove(path);return false end
   return ok
  end
+ local function poll()
+  local ready=pending
+  pending={}
+  for _,item in ipairs(ready) do
+   local data=files.readLimited(item.path,item.limit)
+   os.remove(item.path)
+   pcall(item.done,data)
+  end
+ end
+ return fetch,poll
 end
 do
- local engine
+ local engine,poll
  function suite.registerUpdater()
   if type(downloadUrlToFile)~='function' then return end
   local files=makeUpdateFiles(ffi,directory,thisScript().path)
@@ -3369,11 +3378,13 @@ do
    return connected and here() and not suite.bp.isBusy() and not suite.capture.mode
     and not suite.open and not placement and not suite.moving and not rosterRequest and not rosterDialog
     and not isPauseMenuActive() and not sampIsDialogActive() and not sampIsChatInputActive()
-    and not sampIsScoreboardOpen()
+    and not sampIsScoreboardOpen() and not sampIsCursorActive()
   end
+  local fetch
+  fetch,poll=makeUpdateDownloader(files,downloadUrlToFile,os.time)
   engine=newUpdateEngine({
    version=thisScript().version,interval=3600000,startDelay=5000,timeout=60000,
-   clock=getGameTimer,fetch=makeUpdateDownloader(files,downloadUrlToFile,os.time),
+   clock=getGameTimer,fetch=fetch,
    verifyManifest=verifier.verifyManifest,validPayload=verifier.validPayload,
    safe=safe,install=files.install,
    notice=chat,
@@ -3384,7 +3395,7 @@ do
   })
   engine.start(getGameTimer())
  end
- function suite.updateTick(now) if engine then engine.tick(now) end end
+ function suite.updateTick(now) if engine then poll();engine.tick(now) end end
 end
 
 end
