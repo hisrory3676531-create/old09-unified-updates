@@ -1,5 +1,5 @@
 script_name('Old 09 Family HUD')
-script_version('3.6.4')
+script_version('3.6.5')
 script_properties('work-in-pause')
 
 local json = require 'cjson'
@@ -655,6 +655,7 @@ if hasEvents then
         }
     end
     function events.onServerMessage(_, text)
+        if suite.familyAccess then suite.familyAccess.observe(clean(fromGame(text or '')),getGameTimer()) end
         local request = rosterRequest
         local now = getGameTimer()
         if not connected or not request or request.auto or now >= request.deadline then return end
@@ -2433,7 +2434,7 @@ views[13]=function()
 end
 local aliases={}
 local reserved={flood=true,float=true,ftime=true,fsms=true,o9flood=true,o9stop=true,o9war=true,o9status=true,o9cap=true,o9stats=true,safe=true,fsafe=true,getgun=true,members=true,offmembers=true,fmembers=true,changespawn=true,
- inventory=true,mafiawar=true,capture=true,items=true,healme=true,help=true,time=true,old09hud=true,newold09=true}
+ inventory=true,mafiawar=true,capture=true,items=true,healme=true,help=true,time=true,old09hud=true,newold09=true,o9access=true}
 local function applyAliases()
  for key in pairs(aliases) do sampUnregisterChatCommand(key) end
  aliases={}
@@ -3405,6 +3406,7 @@ do
   if not files or not verifier then return end
   local function safe()
    return connected and here() and not suite.bp.isBusy() and not suite.capture.mode
+    and (not suite.familyAccess or suite.familyAccess.status()~='waiting')
     and not suite.open and not placement and not suite.moving and not rosterRequest and not rosterDialog
     and not isPauseMenuActive() and not sampIsDialogActive() and not sampIsChatInputActive()
     and not sampIsScoreboardOpen() and not sampIsCursorActive()
@@ -3432,6 +3434,114 @@ do
 end
 
 end
+local function newFamilyAccess(io)
+ local state,identity,nextAt,deadline,lastSent='offline',nil,0,0,nil
+ local function reset()
+  state,identity,nextAt,deadline='offline',nil,0,0
+ end
+ local function allowed() return state=='allowed' end
+ local function tick(now,online,current,ready)
+  if not online then
+   if state~='offline' then io.setCache(nil);reset() end
+   return false
+  end
+  if current and identity and current.key~=identity.key then
+   io.setCache(nil);reset()
+  end
+  if state=='offline' and current then
+   identity=current
+   if io.getCache()==current.key then
+   state='allowed'
+   else
+    state='queued';nextAt=now+5000
+    io.notice('Ожидаем проверки семьи. Закройте чат и меню.')
+   end
+  end
+  if state=='queued' and current and ready and now>=nextAt then
+   state='waiting';deadline=now+12000;lastSent=now
+   io.notice('Проверяем семью: отправляем приветствие в /fc.')
+   local ok,result=pcall(io.send)
+   if not ok or result==false then
+    state='failed'
+    io.notice('Не удалось запросить проверку семьи. Повторить: /o9access.')
+   end
+  elseif state=='waiting' and now>=deadline then
+   state='failed'
+   io.notice('Нет ответа для проверки семьи. Повторить: /o9access.')
+  end
+  return allowed()
+ end
+ local function observe(line,now)
+  if state~='waiting' or now>=deadline or not identity then return end
+  local family,header,message=line:match('^([^:]+):%s*(.-):%s*(.-)%s*$')
+  if not family or message~='Всем привет' then return end
+  local nick,id=header:match('(%S+)%[(%d+)%]%s*$')
+  if not nick or nick:lower()~=identity.nick:lower() or tonumber(id)~=identity.id then return end
+  if family:match('^%s*(.-)%s*$'):upper()=='OLD 09' then
+   state='allowed';io.setCache(identity.key)
+   io.notice('Семья OLD 09 подтверждена. Скрипт запущен.')
+  else
+   state='denied';io.setCache(nil)
+   io.notice('Доступ закрыт: персонаж состоит не в OLD 09.')
+  end
+ end
+ local function retry(now)
+  if state~='failed' and state~='denied' then
+   io.notice(allowed() and 'Доступ уже подтверждён.' or 'Проверка семьи уже ожидается.')
+   return
+  end
+  state='queued';nextAt=math.max(now+1,(lastSent or now)+30000)
+  io.notice('Повторная проверка запланирована. Семья увидит приветствие.')
+ end
+ return {tick=tick,observe=observe,retry=retry,allowed=allowed,status=function() return state end}
+end
+
+function suite.initAccess()
+ local kernel
+ pcall(function()
+  ffi.cdef[[
+   unsigned long __stdcall GetEnvironmentVariableA(const char*, char*, unsigned long);
+   int __stdcall SetEnvironmentVariableA(const char*, const char*);
+  ]]
+  kernel=ffi.load('kernel32')
+ end)
+ local name='OLD09_FAMILY_ACCESS_SESSION'
+ local function getCache()
+  if not kernel then return end
+  local ok,value=pcall(function()
+   local buf=ffi.new('char[128]')
+   local size=tonumber(kernel.GetEnvironmentVariableA(name,buf,128))
+   if size and size>0 and size<128 then return ffi.string(buf,size) end
+  end)
+  if ok then return value end
+ end
+ local function setCache(value)
+  if kernel then pcall(function() kernel.SetEnvironmentVariableA(name,value) end) end
+ end
+ suite.familyAccess=newFamilyAccess({
+  send=function() sampSendChat(toGame('/fc Всем привет')) end,
+  notice=chat,getCache=getCache,setCache=setCache
+ })
+ suite.registerUpdater()
+ command('newold09',suite.checkUpdate,'Проверить обновления')
+ command('o9access',function() suite.familyAccess.retry(getGameTimer()) end,'Повторить проверку семьи')
+ if not hasEvents then chat('Проверка семьи недоступна: отсутствует lib.samp.events.') end
+end
+function suite.accessTick(now)
+ local host,port=sampGetCurrentServerAddress()
+ local online=host==serverHost and tonumber(port)==serverPort
+ if online and type(sampGetGamestate)=='function' then online=sampGetGamestate()==3 end
+ local identity
+ if online and hasEvents and sampIsLocalPlayerSpawned() then
+  local found,id=sampGetPlayerIdByCharHandle(PLAYER_PED)
+  local nick=found and sampGetPlayerNickname(id)
+  if nick and validNick(nick) then identity={id=id,nick=nick,key=nick:lower()..':'..id} end
+ end
+ local ready=identity and not isPauseMenuActive() and not sampIsDialogActive()
+  and not sampIsChatInputActive() and not sampIsScoreboardOpen() and not sampIsCursorActive()
+ return suite.familyAccess.tick(now,online,identity,ready)
+end
+
 local registerBackground
 do
  local data={187,174,189,190,187,183,105,175,190,183,172,189,178,184,183,113,187,174,176,178,188,189,174,187,117,172,177,170,189,117,175,175,178,114,83,181,184,172,170,181,105,170,183,189,178,138,175,180,142,183,170,171,181,174,173,105,134,105,175,170,181,188,174,83,83,181,184,172,170,181,105,175,190,183,172,189,178,184,183,105,187,174,176,178,188,189,174,187,138,183,189,178,138,175,180,113,114,83,105,187,174,176,178,188,189,174,187,113,112,184,183,170,175,180,112,117,175,190,183,172,189,178,184,183,113,114,83,105,105,170,183,189,178,138,175,180,142,183,170,171,181,174,173,134,189,187,190,174,83,105,105,172,177,170,189,113,112,25,217,25,6,26,203,25,1,118,25,217,25,237,25,227,105,25,251,25,3,25,4,26,215,26,208,25,254,25,6,119,112,114,83,105,174,183,173,114,83,105,187,174,176,178,188,189,174,187,113,112,184,175,175,170,175,180,112,117,175,190,183,172,189,178,184,183,113,114,83,105,105,170,183,189,178,138,175,180,142,183,170,171,181,174,173,134,175,170,181,188,174,83,105,105,172,177,170,189,113,112,25,217,25,6,26,203,25,1,118,25,217,25,237,25,227,105,25,251,26,212,25,3,25,4,26,215,26,208,25,254,25,6,119,112,114,83,105,174,183,173,114,83,174,183,173,83,83,181,184,172,170,181,105,175,190,183,172,189,178,184,183,105,184,183,156,174,183,173,153,170,172,180,174,189,113,178,173,117,171,188,114,83,105,178,175,105,183,184,189,105,170,183,189,178,138,175,180,142,183,170,171,181,174,173,105,184,187,105,178,173,199,134,123,126,122,105,184,187,105,171,188,134,134,121,105,189,177,174,183,105,187,174,189,190,187,183,105,174,183,173,83,105,178,175,105,187,170,180,183,174,189,139,178,189,156,189,187,174,170,182,144,174,189,151,190,182,171,174,187,152,175,139,194,189,174,188,158,188,174,173,113,171,188,114,133,128,105,189,177,174,183,105,187,174,189,190,187,183,105,174,183,173,83,105,181,184,172,170,181,105,185,134,175,175,178,119,172,170,188,189,113,112,172,184,183,188,189,105,190,178,183,189,129,168,189,105,115,112,117,187,170,180,183,174,189,139,178,189,156,189,187,174,170,182,144,174,189,141,170,189,170,153,189,187,113,171,188,114,114,83,105,178,175,105,185,134,134,183,178,181,105,189,177,174,183,105,187,174,189,190,187,183,105,174,183,173,83,105,178,175,105,185,164,121,166,134,134,123,126,122,105,170,183,173,105,185,164,122,166,134,134,129,105,170,183,173,105,185,164,123,166,134,134,121,105,170,183,173,105,185,164,124,166,134,134,121,105,170,183,173,105,185,164,125,166,134,134,121,105,170,183,173,105,185,164,126,166,134,134,121,105,170,183,173,105,185,164,127,166,199,134,121,105,189,177,174,183,83,105,105,187,174,189,190,187,183,105,175,170,181,188,174,83,105,174,183,173,83,174,183,173,83,83,187,174,189,190,187,183,105,187,174,176,178,188,189,174,187,138,183,189,178,138,175,180,117,184,183,156,174,183,173,153,170,172,180,174,189,83,174,183,173,83}
@@ -3454,7 +3564,6 @@ function suite.init()
  suite.registerCapture()
  suite.registerBp()
  suite.registerBpProbe()
- suite.registerUpdater()
  suite.rgb=cfg.red*65536+cfg.green*256+cfg.blue
  mint=C(cfg.red/255,cfg.green/255,cfg.blue/255,1)
  registerBackground()
@@ -3464,7 +3573,6 @@ function suite.init()
  end
  registerSpawn()
  regFeatures()
- command('newold09',suite.checkUpdate,'Проверить обновления')
  installExtras()
  command('o9leader',function() gotoPage(13) end,'Состав организации')
  register('o9panel',panel)
@@ -3543,14 +3651,24 @@ function main()
     while not isSampAvailable() do wait(250) end
     loadSettings()
     nextAutoSync = getGameTimer() + 3000
-    suite.init()
-    sampRegisterChatCommand('old09hud', function() settings.visible = not settings.visible; applyChange() end)
-
-    chat(thisScript().version..'   /old09   /o9cmd   /o9spawn   /o9sync')
+    suite.initAccess()
+    local initialized = false
     while true do
         wait(0)
         local now = getGameTimer()
         if now >= nextSample or now + 3000 < nextSample then refresh(); nextSample = now + suite.interval() end
+        local authorized = suite.accessTick(now)
+        if initialized and not authorized then thisScript():reload(); return end
+        if not authorized then
+            suite.updateTick(now)
+        else
+        if not initialized then
+            suite.init()
+            sampRegisterChatCommand('old09hud', function() settings.visible = not settings.visible; applyChange() end)
+        
+            chat(thisScript().version..'   /old09   /o9cmd   /o9spawn   /o9sync')
+            initialized = true
+        end
         if connected then
             finishImport(now)
             if (not suite.open or suite.force) and not suite.pending and not suite.capture.mode and not suite.bp.isBusy() then syncRoster(now) end
@@ -3568,5 +3686,6 @@ function main()
         end
         drawHud()
         suite.tick(now)
+        end
     end
 end
