@@ -1,5 +1,5 @@
 script_name('Old 09 Family HUD')
-script_version('3.6.2')
+script_version('3.6.3')
 script_properties('work-in-pause')
 
 local json = require 'cjson'
@@ -2436,7 +2436,7 @@ views[13]=function()
 end
 local aliases={}
 local reserved={flood=true,float=true,ftime=true,fsms=true,o9flood=true,o9stop=true,o9war=true,o9status=true,o9cap=true,o9stats=true,safe=true,fsafe=true,getgun=true,members=true,offmembers=true,fmembers=true,changespawn=true,
- inventory=true,mafiawar=true,capture=true,items=true,healme=true,help=true,time=true,old09hud=true}
+ inventory=true,mafiawar=true,capture=true,items=true,healme=true,help=true,time=true,old09hud=true,newold09=true}
 local function applyAliases()
  for key in pairs(aliases) do sampUnregisterChatCommand(key) end
  aliases={}
@@ -3166,27 +3166,56 @@ local function newUpdateEngine(io)
  end
  local function reset(now)
   self.sequence=self.sequence+1
-  self.phase='idle';self.deadline=nil;self.record=nil;self.data=nil
+  self.phase='idle';self.deadline=nil;self.record=nil;self.data=nil;self.manual=nil
   self.nextCheck=now+io.interval
  end
  local function receivePayload(sequence,data)
   if sequence~=self.sequence or self.phase~='payload' then return end
   local ok,valid=pcall(io.validPayload,data,self.record)
-  if not ok or not valid then return reset(io.clock()) end
+  if not ok or not valid then
+   if self.manual then io.notice(data and 'Файл обновления не прошёл проверку.' or 'Не удалось скачать файл обновления.') end
+   return reset(io.clock())
+  end
   self.data=data;self.phase='ready';self.deadline=nil
   io.notice('Найдено обновление OLD 09 '..self.record.version..'.')
  end
  local function receiveManifest(sequence,data)
   if sequence~=self.sequence or self.phase~='manifest' then return end
   local ok,record=pcall(io.verifyManifest,data)
-  if not ok or type(record)~='table' or not newer(record.version,io.version) then return reset(io.clock()) end
+  if not ok or type(record)~='table' then
+   if self.manual then io.notice(data and 'Версия обновления не прошла проверку.' or 'Не удалось проверить обновления. Попробуйте позже.') end
+   return reset(io.clock())
+  end
+  if not newer(record.version,io.version) then
+   if self.manual then io.notice('Новых версий не найдено. Установлена версия '..io.version..'.') end
+   return reset(io.clock())
+  end
   self.record=record;self.phase='payload';self.deadline=io.clock()+io.timeout
   local started,result=pcall(io.fetch,'payload',record,function(value) receivePayload(sequence,value) end)
-  if not started or not result then reset(io.clock()) end
+  if not started or not result then
+   if self.manual then io.notice('Не удалось скачать файл обновления.') end
+   reset(io.clock())
+  end
  end
  function self.start(now) self.nextCheck=now+io.startDelay end
+ function self.checkNow(now)
+  if self.phase=='idle' then
+   self.manual=true;self.nextCheck=now
+   io.notice('Проверяю обновления OLD 09...')
+  elseif self.phase=='manifest' or self.phase=='payload' then
+   self.manual=true
+   io.notice('Проверка обновлений уже выполняется.')
+  elseif self.phase=='ready' then
+   io.notice('Обновление скачано и ожидает безопасного момента.')
+  else
+   io.notice('Обновление уже устанавливается.')
+  end
+ end
  function self.tick(now)
-  if (self.phase=='manifest' or self.phase=='payload') and now>=self.deadline then return reset(now) end
+  if (self.phase=='manifest' or self.phase=='payload') and now>=self.deadline then
+   if self.manual then io.notice('Не удалось проверить обновления: истекло время ожидания.') end
+   return reset(now)
+  end
   if self.phase=='ready' then
    local ok,safe=pcall(io.safe)
    if not ok or not safe then return end
@@ -3205,7 +3234,10 @@ local function newUpdateEngine(io)
   local sequence=self.sequence
   self.phase='manifest';self.deadline=now+io.timeout
   local started,result=pcall(io.fetch,'manifest',nil,function(value) receiveManifest(sequence,value) end)
-  if not started or not result then reset(now) end
+  if not started or not result then
+   if self.manual then io.notice('Не удалось проверить обновления. Попробуйте позже.') end
+   reset(now)
+  end
  end
  return self
 end
@@ -3395,6 +3427,10 @@ do
   })
   engine.start(getGameTimer())
  end
+ function suite.checkUpdate()
+  if not engine then return chat('Проверка обновлений недоступна.') end
+  engine.checkNow(getGameTimer())
+ end
  function suite.updateTick(now) if engine then poll();engine.tick(now) end end
 end
 
@@ -3431,6 +3467,7 @@ function suite.init()
  end
  registerSpawn()
  regFeatures()
+ command('newold09',suite.checkUpdate,'Проверить обновления')
  installExtras()
  command('o9leader',function() gotoPage(13) end,'Состав организации')
  register('o9panel',panel)
