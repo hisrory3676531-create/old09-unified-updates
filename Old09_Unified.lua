@@ -1,5 +1,5 @@
 script_name('Old 09 Family HUD')
-script_version('3.6.3')
+script_version('3.6.4')
 script_properties('work-in-pause')
 
 local json = require 'cjson'
@@ -764,7 +764,7 @@ local function installSuite()
 local ui, ffi = require 'mimgui', require 'ffi'
 local V, C = ui.ImVec2, ui.ImVec4
 local mint = C(.75,.52,.99,1)
-local names={'Обзор','Семья','Фракции','Оружейная','Биндер','Спавн','Экран','Мир'}
+local names={'Обзор','Семья','Фракции','Оружейная','Капт','Спавн','Экран','Мир'}
 local arms={'Сейф семьи','Сейф ДНК','Склад','Докрафт'}
 local weapons={'Deagle','AK-47','M4','Shotgun','Rifle'}
 local wid={24,30,31,25,33}
@@ -923,7 +923,7 @@ local function bind(args)
  for i=1,10 do
   if key and key:lower()==cfg['alias'..i]:lower() then return draft(cfg['bind'..i],rest) end
  end
- chat('Формат /o9 имя аргумент. Список в /old09 > Биндер.')
+ chat('Формат /o9 имя аргумент. Список в /old09 > Капт.')
 end
 local function ammo(i) return math.max(0,getAmmoInCharWeapon(PLAYER_PED,wid[i])) end
 local function need(i) return math.max(0,cfg['a'..cfg.profile..i]-ammo(i)) end
@@ -1181,9 +1181,6 @@ views[5]=function()
  end
  note('* ID 2 отсутствовал в списке доступных стрел сервера.')
  title('Банды и байкеры')
- if button('Банды   /capture',205) then draft('/capture') end
- ui.SameLine()
- if button('Байкеры   /capture',205) then draft('/capture') end
  if button(suite.capture.mode=='capture' and 'Остановить авто /capture' or 'Авто /capture') then
   suite.startCapture('capture')
  end
