@@ -1,5 +1,5 @@
 script_name('Old 09 Family HUD')
-script_version('3.6.5')
+script_version('3.6.6')
 script_properties('work-in-pause')
 
 local json = require 'cjson'
@@ -3459,7 +3459,7 @@ local function newFamilyAccess(io)
   end
   if state=='queued' and current and ready and now>=nextAt then
    state='waiting';deadline=now+12000;lastSent=now
-   io.notice('Проверяем семью: отправляем приветствие в /fc.')
+   io.notice('Проверяем семью: отправляем сообщение в /fc.')
    local ok,result=pcall(io.send)
    if not ok or result==false then
     state='failed'
@@ -3474,7 +3474,7 @@ local function newFamilyAccess(io)
  local function observe(line,now)
   if state~='waiting' or now>=deadline or not identity then return end
   local family,header,message=line:match('^([^:]+):%s*(.-):%s*(.-)%s*$')
-  if not family or message~='Всем привет' then return end
+  if not family or message~=')' then return end
   local nick,id=header:match('(%S+)%[(%d+)%]%s*$')
   if not nick or nick:lower()~=identity.nick:lower() or tonumber(id)~=identity.id then return end
   if family:match('^%s*(.-)%s*$'):upper()=='OLD 09' then
@@ -3491,7 +3491,7 @@ local function newFamilyAccess(io)
    return
   end
   state='queued';nextAt=math.max(now+1,(lastSent or now)+30000)
-  io.notice('Повторная проверка запланирована. Семья увидит приветствие.')
+  io.notice('Повторная проверка запланирована. Семья увидит сообщение.')
  end
  return {tick=tick,observe=observe,retry=retry,allowed=allowed,status=function() return state end}
 end
@@ -3519,7 +3519,7 @@ function suite.initAccess()
   if kernel then pcall(function() kernel.SetEnvironmentVariableA(name,value) end) end
  end
  suite.familyAccess=newFamilyAccess({
-  send=function() sampSendChat(toGame('/fc Всем привет')) end,
+  send=function() sampSendChat(toGame('/fc )')) end,
   notice=chat,getCache=getCache,setCache=setCache
  })
  suite.registerUpdater()
