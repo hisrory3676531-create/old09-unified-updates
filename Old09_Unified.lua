@@ -1,5 +1,5 @@
 script_name('Old 09 Family HUD')
-script_version('3.6.6')
+script_version('3.6.7')
 script_properties('work-in-pause')
 
 local json = require 'cjson'
@@ -1607,7 +1607,7 @@ local function featureTick(now)
   if inv.status=='Ждём ответ /inventory' then inv.status='Нет подходящего ответа. Проверьте /inventory вручную.' end
   inv.asked=nil
  end
- armAssist(now)
+ if not suite.factionKitBusy() then armAssist(now) end
 end
 names[10]='Ресурсы'
 views[10]=function()
@@ -3146,6 +3146,218 @@ do
 end
 
 do
+ cfg.factionKit=false;cfg.factionRobbery=false
+ cfg.factionDeagle=2;cfg.factionM4=4;cfg.factionRifle=3;cfg.factionArmour=1
+ limits.factionDeagle={0,10};limits.factionM4={0,10};limits.factionRifle={0,10};limits.factionArmour={0,1}
+
+ local kit,kitIntent,altIntent,pendingRobbery,lastRobbery=nil,nil,nil,nil,nil
+ local weaponNames={'deagle','m4','rifle','бронежилет'}
+ local weaponIds={24,31,33}
+ local weaponAmounts={50,100,10}
+ local function foreground()
+  return not isGameWindowForeground or isGameWindowForeground()
+ end
+ local function accessReady()
+  return suite.familyAccess and suite.familyAccess.allowed()
+ end
+ local function kitStop(reason)
+  if not kit then return end
+  kit=nil;kitIntent=nil
+  if reason then chat('Комплект остановлен: '..reason) end
+ end
+ local function kitTitle(caption)
+  local t=norm(caption)
+  return t:find('^взять оружие со склада%s')~=nil or t=='взять оружие со склада'
+ end
+ local function rowName(s)
+  s=norm(s)
+  for i,name in ipairs(weaponNames) do
+   if s==name or s:find('^'..name..'[%s%[]') then return i end
+  end
+ end
+ local function readRows(body,style)
+  if type(body)~='string' or #body==0 or #body>8192 then return end
+  local rows,count={},0
+  body=body:gsub('\r\n','\n'):gsub('\n$','')
+  for line in (body..'\n'):gmatch('(.-)\n') do
+   if line=='' or count>40 then return end
+   if style~=5 or count>0 then
+    local index=rowName(line)
+    if index then
+     if rows[index] then return end
+     local label=line:gsub('%{%x%x%x%x%x%x%x?%x?%}',''):match('^%s*([^%s%[%]]+)')
+     if not label or #label>64 then return end
+     rows[index]={row=count-(style==5 and 1 or 0),label=label}
+    end
+   end
+   count=count+1
+  end
+  if count<4 or count>40 then return end
+  for i=1,4 do if rows[i]==nil then return end end
+  return rows
+ end
+ local function currentKitDialog()
+  if not kit or not sampIsDialogActive() or sampIsDialogClientside()
+   or sampGetCurrentDialogId()~=kit.id or sampGetCurrentDialogType()~=kit.style then return false end
+  local caption=sampGetDialogCaption()
+  -- The launcher may expose an empty current caption for a verified server dialog.
+  return caption==nil or caption=='' or kitTitle(caption)
+ end
+ local function kitDialog(id,style,caption,body,now)
+  local match=(style==4 or style==5) and kitTitle(caption)
+  if kit then
+   if not match or id~=kit.id or style~=kit.style then return kitStop('открылось другое окно') end
+   local rows=readRows(body,style)
+   if not rows then return kitStop('не удалось безопасно распознать список склада') end
+   kit.rows=rows
+   if kit.phase=='waiting' then kit.dialog=true end
+   return
+  end
+  if not cfg.factionKit or not kitIntent or now>kitIntent or not match or not here() or not accessReady()
+   or suite.capture.mode or suite.bp.isBusy() then return end
+  kitIntent=nil
+  local counts={cfg.factionDeagle,cfg.factionM4,cfg.factionRifle,cfg.factionArmour}
+  if counts[1]+counts[2]+counts[3]+counts[4]==0 then return chat('Комплект пуст: проверьте настройки фракции.') end
+  local rows=readRows(body,style)
+  if not rows then return chat('Комплект остановлен: не удалось безопасно распознать список склада.') end
+  kit={id=id,style=style,rows=rows,counts=counts,index=1,phase='ready',deadline=now+4000,at=now}
+  armUntil=nil;dialogSeen=nil;inv.pending=nil
+ end
+ local function kitResponse(id,button,row)
+  if not kit then return end
+  if kit.ownResponse and id==kit.id and button==1 and row==kit.row then
+   kit.ownResponse=false
+  else
+   kitStop('окном управляет игрок')
+  end
+ end
+ local function kitWeapon(id,amount)
+  if not kit or kit.phase~='waiting' or kit.index>3 then return end
+  if id==weaponIds[kit.index] and amount==weaponAmounts[kit.index] then kit.confirmed=true end
+ end
+ local function kitArmour(value)
+  if kit and kit.phase=='waiting' and kit.index==4 and type(value)=='number' and value>=95 and value<=100 then
+   kit.confirmed=true
+  end
+ end
+ local function kitTick(now)
+  if not kit then return end
+  if not cfg.factionKit or not here() or not connected or suite.capture.mode or suite.bp.isBusy()
+   or isPauseMenuActive() or sampIsChatInputActive() or sampIsScoreboardOpen() or not foreground() then
+   return kitStop('условия изменились')
+  end
+  if now>=kit.deadline then
+   local ok,details=pcall(function()
+    local active=sampIsDialogActive()
+    local same=active and sampGetCurrentDialogId()==kit.id and sampGetCurrentDialogType()==kit.style
+    local raw=same and sampGetDialogCaption() or ''
+    return ('phase=%s active=%s client=%s id=%s style=%s title=%s confirmed=%s reopened=%s'):format(
+     kit.phase,tostring(active),tostring(active and sampIsDialogClientside()),
+     active and tostring(sampGetCurrentDialogId()) or '-',active and tostring(sampGetCurrentDialogType()) or '-',
+     tostring(same and kitTitle(raw)),tostring(kit.confirmed),tostring(kit.dialog))
+   end)
+   print('[OLD09 faction] '..(ok and details or 'dialog state unavailable'))
+   return kitStop(kit.phase=='ready' and 'окно склада недоступно' or 'нет подтверждения сервера; проверьте склад')
+  end
+  if kit.phase=='waiting' then
+   if not kit.confirmed or not kit.dialog then return end
+   kit.counts[kit.index]=kit.counts[kit.index]-1
+   kit.phase='ready';kit.at=now+150;kit.deadline=now+4000
+  end
+  if now<kit.at or not currentKitDialog() then return end
+  while kit.index<=4 and kit.counts[kit.index]==0 do kit.index=kit.index+1 end
+  if kit.index>4 then
+   kit=nil
+   sampCloseCurrentDialogWithButton(0)
+   return chat('Комплект фракции получен.')
+  end
+  local item=kit.rows[kit.index]
+  kit.row=item.row
+  kit.phase='waiting';kit.confirmed=false;kit.dialog=false;kit.deadline=now+4000;kit.ownResponse=true
+  local ok=pcall(function()
+   sampSendDialogResponse(kit.id,1,kit.row,item.label)
+  end)
+  if kit then kit.ownResponse=false end
+  if not ok then kitStop('не удалось выбрать оружие') end
+ end
+ local function robberyMessage(raw,now)
+  if not cfg.factionRobbery or not altIntent or now>altIntent or not here() or not accessReady() then return end
+  local s=clean(fromGame(raw or ''))
+  if not s:find('^%- Rene Descartes: Имейте совесть%. Вы уже грабили недавно%. Полиция уже едет%.') then return end
+  local a,b=s:match('До следующего ограбления%s+(%d+):(%d%d)')
+  if not a or #a>3 or tonumber(b)>59 then return end
+  altIntent=nil
+  if lastRobbery and now-lastRobbery<30000 then return end
+  pendingRobbery={text='/f До следующего ограбления аммо: '..a..':'..b,deadline=now+5000}
+ end
+ if hasEvents then
+  local oldShow,oldResponse,oldCommand,oldMessage=events.onShowDialog,events.onSendDialogResponse,events.onSendCommand,events.onServerMessage
+  local oldWeapon,oldArmour=events.onGivePlayerWeapon,events.onSetPlayerArmour
+  function events.onShowDialog(id,style,caption,left,right,body)
+   kitDialog(id,style,caption,body,getGameTimer())
+   if oldShow then return oldShow(id,style,caption,left,right,body) end
+  end
+  function events.onSendDialogResponse(id,button,row,entry)
+   kitResponse(id,button,row)
+   if oldResponse then return oldResponse(id,button,row,entry) end
+  end
+  function events.onSendCommand(command)
+   if cfg.factionKit and not kit and here() and trim(command or ''):lower()=='/getgun' then kitIntent=getGameTimer()+8000 end
+   if oldCommand then return oldCommand(command) end
+  end
+  function events.onServerMessage(color,raw)
+   robberyMessage(raw,getGameTimer())
+   if oldMessage then return oldMessage(color,raw) end
+  end
+  function events.onGivePlayerWeapon(id,amount)
+   kitWeapon(id,amount)
+   if oldWeapon then return oldWeapon(id,amount) end
+  end
+  function events.onSetPlayerArmour(value)
+   kitArmour(value)
+   if oldArmour then return oldArmour(value) end
+  end
+ end
+ function suite.factionKitBusy() return kit~=nil end
+ function suite.factionBusy() return kit~=nil or pendingRobbery~=nil end
+ function suite.factionTick(now)
+  if not here() or not connected or not accessReady() then
+   kitStop();kitIntent=nil;altIntent=nil;pendingRobbery=nil;lastRobbery=nil
+   return
+  end
+  if not kit and not suite.open and not isPauseMenuActive() and not sampIsChatInputActive()
+   and not sampIsDialogActive() and not sampIsScoreboardOpen() and foreground() then
+   if cfg.factionKit and (wasKeyPressed(70) or wasKeyPressed(13)) then kitIntent=now+8000 end
+   if cfg.factionRobbery and (wasKeyPressed(18) or wasKeyPressed(164)) then altIntent=now+8000 end
+  end
+  kitTick(now)
+  if pendingRobbery then
+   if not cfg.factionRobbery or now>=pendingRobbery.deadline then pendingRobbery=nil
+   elseif not suite.capture.mode and not suite.bp.isBusy() and not rosterRequest and not suite.pending
+    and not isPauseMenuActive() and not sampIsDialogActive() and not sampIsChatInputActive()
+    and not sampIsScoreboardOpen() and foreground() then
+    local message=pendingRobbery.text;pendingRobbery=nil;lastRobbery=now
+    sampSendChat(toGame(message))
+   end
+  end
+ end
+ names[15]='Фракция+'
+ views[15]=function()
+  title('Быстрый комплект со склада')
+  check('factionKit','Автоматически брать комплект')
+  slider('factionDeagle','Deagle, выдач')
+  slider('factionM4','M4, выдач')
+  slider('factionRifle','Rifle, выдач')
+  slider('factionArmour','Бронежилет')
+  note('Откройте склад через F, Enter или /getgun. Каждая выдача требует подтверждения сервера.')
+  if kit and button('Остановить комплект') then kitStop('отменено игроком') end
+  title('Ограбление аммо')
+  check('factionRobbery','Отправлять откат в /f')
+  note('После обращения к Rene Descartes через L Alt отправляется остаток из ответа сервера. Не сообщает об успешном ограблении.')
+ end
+end
+
+do
 local function newUpdateEngine(io)
  local self={phase='idle',nextCheck=0,sequence=0}
  local function newer(a,b)
@@ -3405,7 +3617,7 @@ do
   local verifier=makeUpdateVerifier(ffi,'45435331200000006c204945761de5ca528f80f6823cc879627e29b762d2a52cfa4cd4a559c878357aabd3f9c880044538574f18a549b1e17ee684b678862e17b9f712585ef235c6')
   if not files or not verifier then return end
   local function safe()
-   return connected and here() and not suite.bp.isBusy() and not suite.capture.mode
+   return connected and here() and not suite.bp.isBusy() and not suite.capture.mode and not suite.factionBusy()
     and (not suite.familyAccess or suite.familyAccess.status()~='waiting')
     and not suite.open and not placement and not suite.moving and not rosterRequest and not rosterDialog
     and not isPauseMenuActive() and not sampIsDialogActive() and not sampIsChatInputActive()
@@ -3610,6 +3822,7 @@ function suite.tick(now)
  suite.bp.tick(now)
  suite.bp.probeTick(now)
  suite.updateTick(now)
+ suite.factionTick(now)
  if not connected or not here() then
   if active then
    clearSession();revert();active=false;armUntil=nil;selected=nil;latest=nil
