@@ -1,5 +1,5 @@
 script_name('Old 09 Family HUD')
-script_version('3.6.7')
+script_version('3.6.9')
 script_properties('work-in-pause')
 
 local json = require 'cjson'
@@ -3146,11 +3146,19 @@ do
 end
 
 do
- cfg.factionKit=false;cfg.factionRobbery=false
+ cfg.factionKit=false;cfg.factionRobbery=false;cfg.factionBank=false;cfg.factionTimersHud=false;cfg.factionSync=true
  cfg.factionDeagle=2;cfg.factionM4=4;cfg.factionRifle=3;cfg.factionArmour=1
  limits.factionDeagle={0,10};limits.factionM4={0,10};limits.factionRifle={0,10};limits.factionArmour={0,1}
+ for _,city in ipairs({'LS','SF','LV'}) do
+  cfg['bank'..city]=0;limits['bank'..city]={0,4102444800}
+  cfg['ammoTimer'..city]=0;limits['ammoTimer'..city]={0,4102444800}
+  cfg['ammoApprox'..city]=false
+ end
 
- local kit,kitIntent,altIntent,pendingRobbery,lastRobbery=nil,nil,nil,nil,nil
+ local kit,kitIntent=nil,nil
+ local pendingMessages,lastSent={},{}
+ local lastOutbound
+ local bankNotified={}
  local weaponNames={'deagle','m4','rifle','бронежилет'}
  local weaponIds={24,31,33}
  local weaponAmounts={50,100,10}
@@ -3280,15 +3288,166 @@ do
   if kit then kit.ownResponse=false end
   if not ok then kitStop('не удалось выбрать оружие') end
  end
+ local cities={'LS','SF','LV'}
+ local sellers={['Leonhard Euler']='LS',['Bernhard Riemann']='SF',['Rene Descartes']='LV'}
+ local function clock()
+  local ok,t=pcall(os.time)
+  if ok and type(t)=='number' and t>=1577836800 and t<4102444800 then return t end
+ end
+ local function moscow(t,format)
+  return os.date('!'..format,t+3*3600)
+ end
+ local function bankTime(hour,minute,day,month,year)
+  hour,minute,day,month,year=tonumber(hour),tonumber(minute),tonumber(day),tonumber(month),tonumber(year)
+  if not year or year<2020 or year>2099 or not month or month<1 or month>12
+   or not hour or hour>23 or not minute or minute>59 or not day or day<1 then return end
+  local leap=year%4==0 and (year%100~=0 or year%400==0)
+  local lengths={31,leap and 29 or 28,31,30,31,30,31,31,30,31,30,31}
+  if day>lengths[month] then return end
+  local days=0
+  for y=1970,year-1 do days=days+((y%4==0 and (y%100~=0 or y%400==0)) and 366 or 365) end
+  for m=1,month-1 do days=days+lengths[m] end
+  return (days+day-1)*86400+hour*3600+minute*60-3*3600
+ end
+ local function enqueue(key,value,mode,now)
+  if lastSent[key] and now-lastSent[key]<30000 then return end
+  for _,item in ipairs(pendingMessages) do
+   if item.key==key then item.text=value;return end
+  end
+  if #pendingMessages>=8 then return end
+  pendingMessages[#pendingMessages+1]={key=key,text=value,mode=mode,deadline=now+5000}
+ end
+ local function ammoText(city)
+  local t=cfg['ammoTimer'..city]
+  local current=clock()
+  if not current or t<current then return 'неизвестно' end
+  return (cfg['ammoApprox'..city] and '~' or '')..moscow(t,'%H:%M')
+ end
+ local function bankText(city)
+  local t=cfg['bank'..city]
+  return t>0 and moscow(t,'%H:%M %d.%m.%Y') or 'неизвестно'
+ end
+ local function allTimers(prefix,format)
+  local parts={}
+  for _,city in ipairs(cities) do parts[#parts+1]=prefix..' '..city..' - '..format(city) end
+  return table.concat(parts,' | ')
+ end
+ local function shareAmmo()
+  local parts={}
+  for _,city in ipairs(cities) do parts[#parts+1]='AMMO '..city..' MSK '..ammoText(city) end
+  return table.concat(parts,' | ')
+ end
+ local function storeAmmo(city,t,approx,localSource)
+  local key,flag='ammoTimer'..city,'ammoApprox'..city
+  local old,current=cfg[key],clock()
+  if not current or not old or t<current or t>current+1860 then return end
+  if not localSource and old>=current and not cfg[flag] and approx then return end
+  if not localSource and old>=current and t<old-2 then return end
+  if math.abs(old-t)>2 or cfg[flag]~=approx then
+   cfg[key]=t;cfg[flag]=approx;changed()
+  end
+ end
  local function robberyMessage(raw,now)
-  if not cfg.factionRobbery or not altIntent or now>altIntent or not here() or not accessReady() then return end
+  if not cfg.factionRobbery or not here() or not accessReady() then return end
   local s=clean(fromGame(raw or ''))
-  if not s:find('^%- Rene Descartes: Имейте совесть%. Вы уже грабили недавно%. Полиция уже едет%.') then return end
-  local a,b=s:match('До следующего ограбления%s+(%d+):(%d%d)')
-  if not a or #a>3 or tonumber(b)>59 then return end
-  altIntent=nil
-  if lastRobbery and now-lastRobbery<30000 then return end
-  pendingRobbery={text='/f До следующего ограбления аммо: '..a..':'..b,deadline=now+5000}
+  local seller,a,b=s:match("^%- ([A-Za-z][A-Za-z%s%.'%-]*): Имейте совесть%. Вы уже грабили недавно%. Полиция уже едет%. %(%( До следующего ограбления%s+(%d+):(%d%d)%s*%)%)$")
+  if not seller or #seller>48 or not seller:find('%s') or #a>3 or tonumber(b)>59 then return end
+  local city=sellers[seller]
+  if not city then return chat('Продавец аммо не распознан: город не определён, сообщение не отправлено.') end
+  local current=clock()
+  if not current then return chat('Не удалось определить время компьютера. Проверьте системные часы.') end
+  local t=current+tonumber(a)*60+tonumber(b)
+  if t>current+1860 then return chat('Необычный откат аммо: время не отправлено.') end
+  storeAmmo(city,t,false,true)
+  enqueue('ammo'..city,'/f AMMO '..city..' MSK '..moscow(t,'%H:%M'),'ammo',now)
+ end
+ local function bankMessage(raw,now)
+  if not cfg.factionBank or not here() or not accessReady() then return end
+  local s=clean(fromGame(raw or ''))
+  local city,h,m,d,month,y=s:match('^%[Ограбление банка%]%s+Банк%s+(%a+)%s+был ограблен недавно%.%s+Следующее ограбление будет доступно%s+(%d%d?):(%d%d)%s+(%d%d?)%.(%d%d?)%.(%d%d%d%d)%s*$')
+  local all=false
+  if not city then
+   h,m,d,month,y=s:match('^%[Ограбление банка%]%s+Следущие ограбления банков будут доступны%s+(%d%d?):(%d%d)%s+(%d%d?)%.(%d%d?)%.(%d%d%d%d)%s*$')
+   all=h~=nil
+  end
+  local current=clock()
+  if not current or not h or (not all and not cfg['bank'..city]) then return end
+  local t=bankTime(h,m,d,month,y)
+  if not t or t<current-60 or t>current+366*86400 then return end
+  local targets=all and cities or {city}
+  local dirtyBank=false
+  for _,c in ipairs(targets) do
+   if cfg['bank'..c]~=t then cfg['bank'..c]=t;bankNotified[c]=nil;dirtyBank=true end
+  end
+  if dirtyBank then changed() end
+  local value=all and allTimers('BANK',bankText) or ('BANK '..city..' - '..bankText(city))
+  enqueue(all and 'bankAll' or 'bank'..city,'/f '..value,'bank',now)
+ end
+ local function playerTimerMessage(raw)
+  if not cfg.factionSync or not connected or not here() or not accessReady() then return end
+  local s=clean(fromGame(raw or ''))
+  local prefix,nick,id,body=s:match('^(.-)%s+([%w_%[%]%(%)%$@%.=]+)%[(%d+)%]:%s*(.-)%s*$')
+  id=tonumber(id)
+  if not prefix or prefix=='' or #prefix>96 or prefix:find(':',1,true)
+   or not validNick(nick) or not id or id>1003 then return end
+  local ok,online=pcall(sampIsPlayerConnected,id)
+  if not ok or not online then return end
+  local named,name=pcall(sampGetPlayerNickname,id)
+  if not named or name~=nick then return end
+  local found,myId=sampGetPlayerIdByCharHandle(PLAYER_PED)
+  if found and myId==id then return end
+  local current=clock()
+  if not current then return end
+  local robbed=body:match('^%+AMMO%s+(%u%u)%.?$')
+  if robbed then
+   if cfg['ammoTimer'..robbed] then storeAmmo(robbed,current+1800,true,false) end
+   return
+  end
+  local values,kind,seen={},nil,{}
+  for part in (body..'|'):gmatch('(.-)|') do
+   part=trim(part)
+   local city,value=part:match('^AMMO%s+(%u%u)%s+MSK%s+(%S+)$')
+   local entryKind=city and 'absolute'
+   if not city then city,value=part:match('^AMMO%s+(%u%u)%s*[-:]%s*(%S+)$');entryKind=city and 'legacy' end
+   if not city then city,value=part:match('^BANK%s+(%u%u)%s*%-%s*(.-)%s*$');entryKind=city and 'bank' end
+   if not city or not cfg['bank'..city] or seen[city] or (kind and kind~=entryKind) then return end
+   kind=entryKind;seen[city]=true
+   if value~='xx:xx' and value~='неизвестно' then
+    local t,approx
+    if kind=='bank' then
+     local h,m,d,month,y=value:match('^(%d%d?):(%d%d)%s+(%d%d?)%.(%d%d?)%.(%d%d%d%d)$')
+     if h then t=bankTime(h,m,d,month,y) end
+     if not t or t<current-60 or t>current+366*86400 then return end
+    else
+     local marked=value:sub(1,1)=='~'
+     if marked then value=value:sub(2) end
+     local a,b=value:match('^(%d%d?):(%d%d)$')
+     a,b=tonumber(a),tonumber(b)
+     if not a or not b or b>59 then return end
+     if kind=='legacy' then
+      if marked or a*60+b>1800 then return end
+      t=current+a*60+b;approx=true
+     else
+      if a>23 then return end
+      t=current-((current+3*3600)%86400)+a*3600+b*60+59
+      if t<current then t=t+86400 end
+      if t>current+1860 then return end
+      approx=marked
+     end
+    end
+    values[#values+1]={city=city,time=t,approx=approx}
+   end
+  end
+  for _,v in ipairs(values) do
+   if kind=='bank' then
+    local key='bank'..v.city
+    if (cfg[key]<current or v.time>=cfg[key]) and cfg[key]~=v.time then
+     cfg[key]=v.time;bankNotified[v.city]=nil;changed()
+    end
+   else
+    storeAmmo(v.city,v.time,v.approx,false)
+   end
+  end
  end
  if hasEvents then
   local oldShow,oldResponse,oldCommand,oldMessage=events.onShowDialog,events.onSendDialogResponse,events.onSendCommand,events.onServerMessage
@@ -3307,6 +3466,8 @@ do
   end
   function events.onServerMessage(color,raw)
    robberyMessage(raw,getGameTimer())
+   bankMessage(raw,getGameTimer())
+   playerTimerMessage(raw)
    if oldMessage then return oldMessage(color,raw) end
   end
   function events.onGivePlayerWeapon(id,amount)
@@ -3319,25 +3480,67 @@ do
   end
  end
  function suite.factionKitBusy() return kit~=nil end
- function suite.factionBusy() return kit~=nil or pendingRobbery~=nil end
+ function suite.factionBusy() return kit~=nil or #pendingMessages>0 end
+ function suite.registerFaction()
+  command('ammoshow',function()
+   if here() and accessReady() then chat(allTimers('AMMO',ammoText)) end
+  end,'Время ограблений аммо')
+  command('ammosend',function()
+   if here() and accessReady() then enqueue('ammoManual','/f '..shareAmmo(),'manual',getGameTimer()) end
+  end,'Передать время аммо во фракцию')
+  command('robshow',function()
+   if here() and accessReady() then chat(allTimers('BANK',bankText)) end
+  end,'Время ограблений банков')
+  command('robsend',function()
+   if here() and accessReady() then enqueue('bankManual','/f '..allTimers('BANK',bankText),'manual',getGameTimer()) end
+  end,'Передать время банков во фракцию')
+  command('bt',function()
+   cfg.factionBank=not cfg.factionBank;changed()
+   chat(cfg.factionBank and 'Помощник банков включён.' or 'Помощник банков выключен.')
+  end,'Помощник банков')
+ end
+ local oldRows=suite.moreRows
+ function suite.moreRows(line,now)
+  oldRows(line,now)
+  if cfg.factionTimersHud and accessReady() then
+   line(allTimers('AMMO',ammoText))
+   line(allTimers('BANK',bankText))
+  end
+ end
  function suite.factionTick(now)
   if not here() or not connected or not accessReady() then
-   kitStop();kitIntent=nil;altIntent=nil;pendingRobbery=nil;lastRobbery=nil
+   kitStop();kitIntent=nil;pendingMessages={};lastSent={};lastOutbound=nil;bankNotified={}
    return
   end
   if not kit and not suite.open and not isPauseMenuActive() and not sampIsChatInputActive()
    and not sampIsDialogActive() and not sampIsScoreboardOpen() and foreground() then
    if cfg.factionKit and (wasKeyPressed(70) or wasKeyPressed(13)) then kitIntent=now+8000 end
-   if cfg.factionRobbery and (wasKeyPressed(18) or wasKeyPressed(164)) then altIntent=now+8000 end
   end
   kitTick(now)
-  if pendingRobbery then
-   if not cfg.factionRobbery or now>=pendingRobbery.deadline then pendingRobbery=nil
+  if cfg.factionBank then
+   local current=clock()
+   if current then
+    for _,city in ipairs(cities) do
+     local t=cfg['bank'..city]
+     if t>current and t-current<=300 and bankNotified[city]~=t then
+      bankNotified[city]=t
+      chat('Ограбление банка '..city..' доступно в '..bankText(city)..' по Москве.')
+     end
+    end
+   end
+  end
+  local item=pendingMessages[1]
+  if item then
+   if (item.mode=='ammo' and not cfg.factionRobbery) or (item.mode=='bank' and not cfg.factionBank) then
+    table.remove(pendingMessages,1)
+   elseif now>=item.deadline then
+    table.remove(pendingMessages,1)
+    chat('Не удалось отправить время ограбления: попробуйте снова.')
    elseif not suite.capture.mode and not suite.bp.isBusy() and not rosterRequest and not suite.pending
     and not isPauseMenuActive() and not sampIsDialogActive() and not sampIsChatInputActive()
-    and not sampIsScoreboardOpen() and foreground() then
-    local message=pendingRobbery.text;pendingRobbery=nil;lastRobbery=now
-    sampSendChat(toGame(message))
+    and not sampIsScoreboardOpen() and foreground() and (not lastOutbound or now-lastOutbound>=1500) then
+    table.remove(pendingMessages,1);lastSent[item.key]=now;lastOutbound=now
+    sampSendChat(toGame(item.text))
    end
   end
  end
@@ -3353,7 +3556,14 @@ do
   if kit and button('Остановить комплект') then kitStop('отменено игроком') end
   title('Ограбление аммо')
   check('factionRobbery','Отправлять откат в /f')
-  note('После обращения к Rene Descartes через L Alt отправляется остаток из ответа сервера. Не сообщает об успешном ограблении.')
+  note('По ответу продавца отправляется время следующего ограбления по Москве. Системные часы компьютера должны быть точными.')
+  text(allTimers('AMMO',ammoText))
+  title('Ограбление банков')
+  check('factionBank','Помощник банков: время и отправка в /f')
+  text(allTimers('BANK',bankText))
+  check('factionSync','Получать время из сообщений игроков')
+  check('factionTimersHud','Показывать время аммо и банков в HUD')
+  note('Сообщения AMMO без MSK считаются старым обратным отсчётом; ~ отмечает примерное время. /ammoshow и /robshow — показать; /ammosend и /robsend — отправить.')
  end
 end
 
@@ -3785,6 +3995,7 @@ function suite.init()
  end
  registerSpawn()
  regFeatures()
+ suite.registerFaction()
  installExtras()
  command('o9leader',function() gotoPage(13) end,'Состав организации')
  register('o9panel',panel)
